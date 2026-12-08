@@ -4,10 +4,10 @@
 public sealed class AnalysedFileDetails
 {
     public required string FileName { get; set; }
+    public FileAttributes Attributes { get; set; }
     public long UncompressedSize { get; set; }
     public long CompressedSize { get; set; }
     public WOFCompressionAlgorithm CompressionMode { get; set; }
-    public FileInfo? FileInfo { get; set; }
 }
 
 
@@ -101,7 +101,8 @@ public readonly record struct CompressionProgressBaseline(
     int ProcessedFiles,
     int FailedFiles);
 
-internal readonly record struct FileOperationResult(bool Succeeded, string? FailureReason = null);
+internal readonly record struct FileOperationResult(
+    bool Succeeded, string? FailureReason = null, bool InsufficientDiskSpace = false);
 
 public enum CompressionFileState : int
 {
