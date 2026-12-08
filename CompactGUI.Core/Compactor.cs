@@ -303,7 +303,9 @@ public sealed class Compactor : ICompressor, IDisposable
             return filesList
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Where(File.Exists)
-                .Select(file => new FileDetails(file, new FileInfo(file).Length, WOFCompressionAlgorithm.NO_COMPRESSION))
+                .Select(path => (Path: path, Info: new FileInfo(path)))
+                .Where(file => file.Info.Exists && !file.Info.Attributes.HasFlag(FileAttributes.SparseFile))
+                .Select(file => new FileDetails(file.Path, file.Info.Length, WOFCompressionAlgorithm.NO_COMPRESSION))
                 .ToList();
         }
 
@@ -321,6 +323,7 @@ public sealed class Compactor : ICompressor, IDisposable
                 && !resumeExcludedFiles.Contains(fl.FileName)
                 && !notBeneficialCache.ShouldSkip(fl.FileName, wofCompressionAlgorithm)
                 && fl.UncompressedSize > clusterSize
+                && !fl.Attributes.HasFlag(FileAttributes.SparseFile)
                 && !excludedFiles.Contains(fl.FileName)
             )
             .Select(fl => new FileDetails(fl.FileName, fl.UncompressedSize, fl.CompressionMode))
