@@ -141,6 +141,7 @@ public sealed class Uncompactor : ICompressor, IDisposable
         {
             using (SafeFileHandle fs = File.OpenHandle(file))
             {
+                uint bytesReturned;
                 bool succeeded = PInvoke.DeviceIoControl(
                     (Windows.Win32.Foundation.HANDLE)fs.DangerousGetHandle(),
                     WOFHelper.FSCTL_DELETE_EXTERNAL_BACKING,
@@ -148,14 +149,14 @@ public sealed class Uncompactor : ICompressor, IDisposable
                     0,
                     null,
                     0,
-                    null,
+                    &bytesReturned,
                     null);
 
                 GC.KeepAlive(fs);
 
                 if (succeeded) return new FileOperationResult(true);
 
-                int errorCode = Marshal.GetLastWin32Error();
+                int errorCode = Marshal.GetLastPInvokeError();
                 string failureReason = errorCode == 0
                     ? "Windows rejected the decompression request."
                     : new Win32Exception(errorCode).Message;
