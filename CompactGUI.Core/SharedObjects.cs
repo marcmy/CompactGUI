@@ -101,7 +101,8 @@ public readonly record struct CompressionProgressBaseline(
     int ProcessedFiles,
     int FailedFiles);
 
-internal readonly record struct FileOperationResult(bool Succeeded, string? FailureReason = null);
+internal readonly record struct FileOperationResult(
+    bool Succeeded, string? FailureReason = null, bool InsufficientDiskSpace = false);
 
 public enum CompressionFileState : int
 {

@@ -29,8 +29,7 @@ public sealed class Compactor : ICompressor, IDisposable
     private long totalProcessedBytes = 0;
     private int processedFileCount = 0;
     private int failedFileCount = 0;
-    private readonly ManualResetEventSlim pauseGate = new(initialState: true);
-    private readonly CancellationTokenSource cancellationTokenSource = new CancellationTokenSource();
+    private readonly FileOperationRunner runner = new();
     private readonly ConcurrentDictionary<string, WOFCompressionAlgorithm> processedFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> failedFiles = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<CompressionWorkItem> workItems = [];
@@ -99,7 +98,7 @@ public sealed class Compactor : ICompressor, IDisposable
 
     public async Task<bool> RunAsync(List<string>? filesList, IProgress<CompressionProgress>? progressMonitor = null, int maxParallelism = 1)
     {
-        if(cancellationTokenSource.IsCancellationRequested) { return false; }
+        if (runner.Token.IsCancellationRequested) return false;
 
         ReportProgress("Building work list");
         CompactorLog.BuildingWorkingFilesList(_logger, workingDirectory);
@@ -108,7 +107,7 @@ public sealed class Compactor : ICompressor, IDisposable
         {
             // Building the work list can scan and match every file in a watched folder.
             // Start that work off the WPF thread even when the analyser has a cached result.
-            workingFiles = (await Task.Run(() => BuildWorkingFilesList(filesList), cancellationTokenSource.Token).ConfigureAwait(false)).ToList();
+            workingFiles = (await Task.Run(() => BuildWorkingFilesList(filesList), runner.Token).ConfigureAwait(false)).ToList();
         }
         catch (OperationCanceledException)
         {
@@ -172,19 +171,25 @@ public sealed class Compactor : ICompressor, IDisposable
         var sw = Stopwatch.StartNew();
 
         if (maxParallelism <= 0) maxParallelism = Environment.ProcessorCount;
-        ParallelOptions parallelOptions = new() { MaxDegreeOfParallelism = maxParallelism, CancellationToken = cancellationTokenSource.Token };
+        maxParallelism = Math.Min(maxParallelism, workingFiles.Count);
+        if (maxParallelism > 1 &&
+            (workingFiles.Any(file => FileOperationRecovery.IsDiskImage(file.FileName)) ||
+             !FileOperationRecovery.HasRoomForParallelWork(workingDirectory, maxParallelism, workingFiles.Max(file => file.UncompressedSize))))
+        {
+            maxParallelism = 1;
+        }
 
         ReportProgress("Compressing");
         CompactorLog.StartingCompression(_logger, workingDirectory, wofCompressionAlgorithm.ToString(), maxParallelism);
         try
         {
-           await Parallel.ForEachAsync(workingFiles, parallelOptions,
-                (file, ctx) =>
-                {
-                    ctx.ThrowIfCancellationRequested();
-
-                    return new ValueTask(PauseAndProcessFile(file, totalFilesSize, cancellationTokenSource.Token, progressMonitor));
-                }).ConfigureAwait(false);
+            await runner.RunAsync(
+                workingFiles,
+                maxParallelism,
+                file => file.UncompressedSize,
+                file => ProcessFile(file, progressMonitor),
+                (file, result) => CompleteFile(file, result, progressMonitor),
+                retryWhileProgress: true).ConfigureAwait(false);
         }
         catch (OperationCanceledException){
             ReportProgress("Idle");
@@ -204,13 +209,9 @@ public sealed class Compactor : ICompressor, IDisposable
         return true;
     }
 
-    private async Task PauseAndProcessFile(FileDetails file, long totalFilesSize, CancellationToken token, IProgress<CompressionProgress>? progressMonitor)
+    private FileOperationResult ProcessFile(FileDetails file, IProgress<CompressionProgress>? progressMonitor)
     {
-        ReportProgress("Waiting to process file", file.FileName);
         CompactorLog.ProcessingFile(_logger, file.FileName, file.UncompressedSize);
-
-        pauseGate.Wait(token);
-        token.ThrowIfCancellationRequested();
 
         var workItem = new CompressionWorkItem(file.FileName, file.UncompressedSize);
         long currentProcessedBytes = progressBaseline.ProcessedBytes + Interlocked.Read(ref totalProcessedBytes);
@@ -227,6 +228,11 @@ public sealed class Compactor : ICompressor, IDisposable
         ReportProgress("Compressing file", file.FileName);
         FileOperationResult operation = WOFCompressFile(file.FileName);
         ReportProgress("Processed file", file.FileName);
+        return operation;
+    }
+
+    private void CompleteFile(FileDetails file, FileOperationResult operation, IProgress<CompressionProgress>? progressMonitor)
+    {
         bool succeeded = operation.Succeeded;
         long? compressedSize = null;
         if (succeeded)
@@ -237,6 +243,7 @@ public sealed class Compactor : ICompressor, IDisposable
         }
         else
         {
+            CompactorLog.FileCompressionFailed(_logger, file.FileName, operation.FailureReason!);
             Interlocked.Increment(ref failedFileCount);
             failedFiles.TryAdd(file.FileName, 0);
         }
@@ -245,7 +252,7 @@ public sealed class Compactor : ICompressor, IDisposable
         int processedFilesCount = progressBaseline.ProcessedFiles + Interlocked.Increment(ref processedFileCount);
         progressMonitor?.Report(CompressionProgress.CreateFileUpdate(
             CalculateProgressPercent(processedBytes, DisplayTotalBytes),
-            workItem,
+            new CompressionWorkItem(file.FileName, file.UncompressedSize),
             succeeded ? CompressionFileState.Completed : CompressionFileState.Failed,
             processedBytes,
             processedFilesCount,
@@ -285,14 +292,12 @@ public sealed class Compactor : ICompressor, IDisposable
 
                 string failureReason = Marshal.GetExceptionForHR(result)?.Message
                     ?? $"Windows returned HRESULT 0x{result:X8}.";
-                CompactorLog.FileCompressionFailed(_logger, filePath, failureReason);
-                return new FileOperationResult(false, failureReason);
+                return new FileOperationResult(false, failureReason, FileOperationRecovery.IsInsufficientDiskSpaceHResult(result));
             }
         }
         catch (Exception ex)
         {
-            CompactorLog.FileCompressionFailed(_logger, filePath, ex.Message);
-            return new FileOperationResult(false, ex.Message);
+            return new FileOperationResult(false, ex.Message, FileOperationRecovery.IsInsufficientDiskSpaceHResult(ex.HResult));
         }
     }
 
@@ -311,7 +316,7 @@ public sealed class Compactor : ICompressor, IDisposable
 
         uint clusterSize = SharedMethods.GetClusterSize(workingDirectory);
 
-        var analysedFiles = await _analyser.GetAnalysedFilesAsync(cancellationTokenSource.Token) ?? [];
+        var analysedFiles = await _analyser.GetAnalysedFilesAsync(runner.Token) ?? [];
         var excludedFiles = SkipListMatcher.GetExcludedFiles(
             workingDirectory,
             analysedFiles.Select(fl => fl.FileName),
@@ -336,28 +341,26 @@ public sealed class Compactor : ICompressor, IDisposable
     public void Pause()
     {
         CompactorLog.CompressionPaused(_logger);
-        pauseGate.Reset();
+        runner.Pause();
     }
 
 
     public void Resume()
     {
-        pauseGate.Set();
+        runner.Resume();
         CompactorLog.CompressionResumed(_logger);
     }
 
 
     public void Cancel()
     {
-        pauseGate.Set();
-        cancellationTokenSource.Cancel();
+        runner.Cancel();
     }
 
 
     public void Dispose()
     {
-        cancellationTokenSource?.Dispose();
-        pauseGate.Dispose();
+        runner.Dispose();
         if (compressionInfoPtr != IntPtr.Zero)
         {
             Marshal.FreeHGlobal(compressionInfoPtr);
