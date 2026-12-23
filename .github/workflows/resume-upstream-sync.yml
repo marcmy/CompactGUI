@@ -1,0 +1,29 @@
+name: Resume upstream sync after merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - master
+
+permissions: {}
+
+jobs:
+  resume:
+    if: >-
+      github.repository == 'marcmy/CompactGUI' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.head.ref == 'upstream-sync' ||
+       startsWith(github.event.pull_request.head.ref, 'upstream-conflict/') ||
+       startsWith(github.event.pull_request.head.ref, 'sync/upstream-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Check for upstream commits that arrived during PR review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run upstream-conflict-pr.yml --repo "$GH_REPO" --ref master
